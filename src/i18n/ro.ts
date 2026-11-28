@@ -241,6 +241,7 @@ export const ro: Dictionary = {
     successUpdated: "Scorul tau a fost actualizat in clasament!",
     skipped: "Scorul nu intră în Top 10 sau ai deja unul mai bun.",
     error: "Eroare la salvare. Încearcă din nou.",
+    startError: "Jocul nu a putut porni. Verifică conexiunea și încearcă din nou.",
     playAgain: "Joaca din nou",
     leaderboard: "Clasament",
     personalHighscore: "Highscore personal:",

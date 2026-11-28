@@ -233,6 +233,7 @@ export interface JocDict {
   successUpdated: string;
   skipped: string;
   error: string;
+  startError: string;
   playAgain: string;
   leaderboard: string;
   personalHighscore: string;
