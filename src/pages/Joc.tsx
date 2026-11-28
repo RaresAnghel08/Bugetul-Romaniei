@@ -1,22 +1,19 @@
 import { useCallback, useRef, useState } from "react";
-import ministereJson from "../../data/ministere.json";
-import type { LeaderboardEntry } from "../lib/gameDb";
+import type { HiddenCard, LeaderboardEntry, RevealedCard } from "../lib/gameDb";
 import {
   fetchLeaderboard,
   fetchTotalPlayers,
-  incrementTotalPlayers,
+  startGame as startServerGame,
+  submitGuess,
   submitScore,
 } from "../lib/gameDb";
 import { formatMld } from "../lib/format";
 import { Seo } from "../components/Seo";
 import { SITE_NAME, toAbsoluteSiteUrl } from "../lib/seo";
 import { useLocale } from "../i18n/LocaleContext";
-import type { MinisterRecord } from "../types";
 
-// Only use ministries that have a 2026 budget and aren't excluded from ranking
-const POOL = (ministereJson as MinisterRecord[]).filter(
-  (m) => m["2026"] !== null && !m.exclude_from_ranking
-);
+// Pairs, answers and the score are decided server-side (joc_* RPC, see scripts/migrate-joc.mjs);
+// this page only renders what the server returns.
 
 const CARD_GRADIENTS = [
   "linear-gradient(145deg, #1e3c72, #2a5298)",
@@ -35,35 +32,6 @@ const CARD_GRADIENTS = [
 
 function getGradient(cod: string): string {
   return CARD_GRADIENTS[Math.abs(parseInt(cod, 10)) % CARD_GRADIENTS.length];
-}
-
-function pickRight(
-  fixedLeft: MinisterRecord,
-  currentScore: number,
-  recentCods: string[]
-): MinisterRecord {
-  const excluded = new Set([fixedLeft.cod, ...recentCods]);
-  let candidates = POOL.filter((m) => !excluded.has(m.cod));
-  if (candidates.length < 3) candidates = POOL.filter((m) => m.cod !== fixedLeft.cod);
-
-  const lv = fixedLeft["2026"] ?? 1;
-  const t = 6 / (currentScore + 6); // 1=easy → 0=hard
-  const target = Math.log(1.3) + t * (Math.log(300) - Math.log(1.3));
-  const sigma = 1.8;
-
-  const weights = candidates.map((m) => {
-    const rv = m["2026"] ?? 1;
-    const logRatio = Math.log(Math.max(lv, rv) / Math.min(lv, rv));
-    return Math.exp(-0.5 * Math.pow((logRatio - target) / sigma, 2));
-  });
-
-  const total = weights.reduce((a, b) => a + b, 0);
-  let rand = Math.random() * total;
-  for (let i = 0; i < candidates.length; i++) {
-    rand -= weights[i];
-    if (rand <= 0) return candidates[i];
-  }
-  return candidates[candidates.length - 1];
 }
 
 function getScoreTitle(score: number, titles: string[]): string {
@@ -89,9 +57,11 @@ type SubmitStatus = "idle" | "loading" | "inserted" | "updated" | "skipped" | "e
 export function JocPage() {
   const { t, locale, path } = useLocale();
   const [phase, setPhase] = useState<Phase>("menu");
-  const [left, setLeft] = useState<MinisterRecord | null>(null);
-  const [right, setRight] = useState<MinisterRecord | null>(null);
-  const [recentCods, setRecentCods] = useState<string[]>([]);
+  const [left, setLeft] = useState<RevealedCard | null>(null);
+  const [right, setRight] = useState<HiddenCard | null>(null);
+  const [rightValue, setRightValue] = useState<number | null>(null);
+  const [pending, setPending] = useState(false);
+  const [startError, setStartError] = useState(false);
   const [score, setScore] = useState(0);
   const [highScore, setHighScore] = useState(() =>
     parseInt(localStorage.getItem("joc-highscore") ?? "0", 10)
@@ -104,7 +74,7 @@ export function JocPage() {
   const [totalPlayers, setTotalPlayers] = useState<number | null>(null);
   const [loadingBoard, setLoadingBoard] = useState(false);
 
-  const countedRef = useRef(false);
+  const sessionRef = useRef<string | null>(null);
   const finalScoreRef = useRef(0);
 
   const seoPath = path("/joc");
@@ -126,63 +96,78 @@ export function JocPage() {
 
   // ── Game Control ───────────────────────────────────────────────────────────
 
-  const startGame = useCallback(() => {
-    const initialLeft = POOL[Math.floor(Math.random() * POOL.length)];
-    const initialRight = pickRight(initialLeft, 0, []);
-    setLeft(initialLeft);
-    setRight(initialRight);
-    setRecentCods([initialLeft.cod]);
-    setScore(0);
-    setSubmitStatus("idle");
-    setPlayerName("");
-    countedRef.current = false;
-    setPhase("playing");
-  }, []);
+  const startGame = useCallback(async () => {
+    if (pending) return;
+    setPending(true);
+    setStartError(false);
+    try {
+      const game = await startServerGame();
+      sessionRef.current = game.session_id;
+      setLeft(game.left);
+      setRight(game.right);
+      setRightValue(null);
+      setScore(0);
+      setSubmitStatus("idle");
+      setPlayerName("");
+      setPhase("playing");
+    } catch {
+      setStartError(true);
+      setPhase("menu");
+    } finally {
+      setPending(false);
+    }
+  }, [pending]);
 
   const handleGuess = useCallback(
-    (guess: "higher" | "lower") => {
-      if (phase !== "playing" || !left || !right) return;
+    async (guess: "higher" | "lower") => {
+      const sessionId = sessionRef.current;
+      if (phase !== "playing" || pending || !sessionId) return;
 
-      const lv = left["2026"] ?? 0;
-      const rv = right["2026"] ?? 0;
+      setPending(true);
+      let result;
+      try {
+        result = await submitGuess(sessionId, guess);
+      } catch (err) {
+        setPending(false);
+        // Session gone (expired / already over): back to the menu; otherwise let them retry
+        const message = (err as { message?: string })?.message ?? "";
+        if (/session_(over|not_found)/.test(message)) {
+          setStartError(true);
+          setPhase("menu");
+        }
+        return;
+      }
+      setPending(false);
+      setRightValue(result.right_value);
 
-      const correct = guess === "higher" ? rv >= lv : rv <= lv;
-
-      if (correct) {
-        const newScore = score + 1;
-        setScore(newScore);
+      if (result.correct) {
+        const next = result;
+        setScore(next.score);
         setPhase("result-correct");
 
         setTimeout(() => {
-          const newLeft = right;
-          const newRecentCods = [...recentCods, left.cod].slice(-4);
-          const newRight = pickRight(newLeft, newScore, newRecentCods);
-          setLeft(newLeft);
-          setRight(newRight);
-          setRecentCods(newRecentCods);
+          setLeft(next.left);
+          setRight(next.right);
+          setRightValue(null);
           setPhase("playing");
         }, 1100);
       } else {
+        const finalScore = result.score;
         setPhase("result-wrong");
 
         setTimeout(() => {
-          finalScoreRef.current = score;
+          finalScoreRef.current = finalScore;
 
-          if (score > highScore) {
-            setHighScore(score);
-            localStorage.setItem("joc-highscore", String(score));
-          }
-
-          if (!countedRef.current) {
-            countedRef.current = true;
-            void incrementTotalPlayers();
+          if (finalScore > highScore) {
+            setHighScore(finalScore);
+            localStorage.setItem("joc-highscore", String(finalScore));
           }
 
           setPhase("gameover");
         }, 1400);
       }
     },
-    [phase, left, right, score, highScore, recentCods]
+    [phase, pending, highScore]
   );
 
   // ── Leaderboard ────────────────────────────────────────────────────────────
@@ -209,11 +194,12 @@ export function JocPage() {
 
   const handleSubmit = useCallback(async () => {
     const name = playerName.trim();
-    if (!name || submitStatus === "loading") return;
+    const sessionId = sessionRef.current;
+    if (!name || !sessionId || submitStatus === "loading") return;
 
     setSubmitStatus("loading");
     try {
-      const result = await submitScore(name, finalScoreRef.current);
+      const result = await submitScore(sessionId, name);
       setSubmitStatus(result);
     } catch {
       setSubmitStatus("error");
@@ -237,9 +223,10 @@ export function JocPage() {
             {t.joc.menuDescBefore} <strong>{t.joc.menuDescStrong1}</strong> {t.joc.menuDescMiddle}{" "}
             <strong>{t.joc.menuDescStrong2}</strong> {t.joc.menuDescAfter}
           </p>
+          {startError && <p className="joc-submit-msg joc-submit-error">{t.joc.startError}</p>}
           <div className="joc-menu-btns">
-            <button className="joc-primary-btn" onClick={startGame}>
-              {t.joc.playNow}
+            <button className="joc-primary-btn" onClick={() => void startGame()} disabled={pending}>
+              {pending ? t.joc.loading : t.joc.playNow}
             </button>
             <button className="joc-secondary-btn" onClick={goToLeaderboard}>
               {t.joc.top10}
@@ -290,7 +277,7 @@ export function JocPage() {
           )}
 
           <div className="joc-btn-row">
-            <button className="joc-primary-btn" onClick={startGame}>
+            <button className="joc-primary-btn" onClick={() => void startGame()} disabled={pending}>
               {t.joc.playNow}
             </button>
             <button className="joc-secondary-btn" onClick={() => setPhase("menu")}>
@@ -363,7 +350,7 @@ export function JocPage() {
           )}
 
           <div className="joc-btn-row">
-            <button className="joc-primary-btn" onClick={startGame}>
+            <button className="joc-primary-btn" onClick={() => void startGame()} disabled={pending}>
               {t.joc.playAgain}
             </button>
             <button className="joc-secondary-btn" onClick={goToLeaderboard}>
@@ -410,7 +397,7 @@ export function JocPage() {
             <p className="joc-ministry-name">{left.nume}</p>
             <div className="joc-divider" />
             <p className="joc-budget-label">{t.joc.budgetLabel}</p>
-            <p className="joc-budget-value">{formatMld(left["2026"], locale)}</p>
+            <p className="joc-budget-value">{formatMld(left.valoare, locale)}</p>
           </div>
         </div>
 
@@ -428,25 +415,27 @@ export function JocPage() {
             <div className="joc-divider" />
             <p className="joc-budget-label">{t.joc.budgetLabel}</p>
 
-            {phase === "playing" ? (
+            {phase === "playing" || rightValue === null ? (
               <div className="joc-guess-btns">
                 <button
                   className="joc-guess-btn joc-guess-btn--higher"
-                  onClick={() => handleGuess("higher")}
+                  onClick={() => void handleGuess("higher")}
+                  disabled={pending || phase !== "playing"}
                 >
                   <span className="joc-guess-arrow">▲</span> {t.joc.higher}{" "}
                   <span className="joc-guess-arrow">▲</span>
                 </button>
                 <button
                   className="joc-guess-btn joc-guess-btn--lower"
-                  onClick={() => handleGuess("lower")}
+                  onClick={() => void handleGuess("lower")}
+                  disabled={pending || phase !== "playing"}
                 >
                   <span className="joc-guess-arrow">▼</span> {t.joc.lower}{" "}
                   <span className="joc-guess-arrow">▼</span>
                 </button>
               </div>
             ) : (
-              <p className="joc-budget-value">{formatMld(right["2026"], locale)}</p>
+              <p className="joc-budget-value">{formatMld(rightValue, locale)}</p>
             )}
           </div>
 

@@ -239,6 +239,7 @@ export const en: Dictionary = {
     successUpdated: "Your leaderboard score has been updated!",
     skipped: "Your score doesn't make the Top 10, or you already have a better one.",
     error: "Error saving score. Please try again.",
+    startError: "The game could not start. Check your connection and try again.",
     playAgain: "Play again",
     leaderboard: "Leaderboard",
     personalHighscore: "Personal highscore:",
